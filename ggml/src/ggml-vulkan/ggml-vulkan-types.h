@@ -1414,6 +1414,11 @@ struct vk_instance_t {
     PFN_vkCmdInsertDebugUtilsLabelEXT  pfn_vkCmdInsertDebugUtilsLabelEXT  = {};
 
     std::vector<size_t> device_indices;
+    // Handles from the enumeration that produced device_indices. Later lookups
+    // must use these handles. Re-enumerating and indexing by number can bind a
+    // different GPU on Windows when the loader order changes.
+    // ref: https://github.com/cjpais/Handy/issues/2358
+    std::vector<vk::PhysicalDevice> physical_devices;
     std::vector<bool>   device_supports_membudget;
     std::vector<bool>   device_host_buffer_import;
     vk_device devices[GGML_VK_MAX_DEVICES];

@@ -4573,6 +4573,33 @@ static bool ggml_vk_has_rebar(const vk::PhysicalDevice & physical_device) {
 
 static void ggml_vk_device_start_keepalive(vk_device& device);
 
+// Resolve an enumeration index captured in ggml_vk_instance_init(). The
+// VkPhysicalDevice handles stay valid for the instance lifetime, so this does
+// not depend on a later enumeratePhysicalDevices() returning the same order.
+static vk::PhysicalDevice ggml_vk_cached_physical_device(size_t enum_index) {
+    if (enum_index < vk_instance.physical_devices.size()) {
+        return vk_instance.physical_devices[enum_index];
+    }
+
+    GGML_LOG_WARN("ggml_vulkan: no cached physical device for enumeration index %zu; re-enumerating\n", enum_index);
+    const std::vector<vk::PhysicalDevice> devices = vk_instance.instance.enumeratePhysicalDevices();
+    if (enum_index >= devices.size()) {
+        std::cerr << "ggml_vulkan: Device with index " << enum_index << " does not exist." << std::endl;
+        throw std::runtime_error("Device not found");
+    }
+    return devices[enum_index];
+}
+
+static const char * ggml_vk_device_type_name(vk::PhysicalDeviceType type) {
+    switch (type) {
+        case vk::PhysicalDeviceType::eDiscreteGpu: return "discrete";
+        case vk::PhysicalDeviceType::eIntegratedGpu: return "integrated";
+        case vk::PhysicalDeviceType::eVirtualGpu: return "virtual";
+        case vk::PhysicalDeviceType::eCpu: return "cpu";
+        default: return "other";
+    }
+}
+
 vk_device ggml_vk_get_device(size_t idx) {
     VK_LOG_DEBUG("ggml_vk_get_device(" << idx << ")");
 
@@ -4587,14 +4614,16 @@ vk_device ggml_vk_get_device(size_t idx) {
 
         size_t dev_num = vk_instance.device_indices[idx];
 
-        std::vector<vk::PhysicalDevice> physical_devices = vk_instance.instance.enumeratePhysicalDevices();
-
-        if (dev_num >= physical_devices.size()) {
-            std::cerr << "ggml_vulkan: Device with index " << dev_num << " does not exist." << std::endl;
-            throw std::runtime_error("Device not found");
+        device->physical_device = ggml_vk_cached_physical_device(dev_num);
+        {
+            const vk::PhysicalDeviceProperties created = device->physical_device.getProperties();
+            GGML_LOG_INFO(
+                "ggml_vulkan: created device %zu from enumeration index %zu: %s (%s)\n",
+                idx,
+                dev_num,
+                created.deviceName.data(),
+                ggml_vk_device_type_name(created.deviceType));
         }
-
-        device->physical_device = physical_devices[dev_num];
         const std::vector<vk::ExtensionProperties> ext_props = device->physical_device.enumerateDeviceExtensionProperties();
 
         device->architecture = get_device_architecture(device->physical_device);
@@ -5629,14 +5658,7 @@ static void ggml_vk_print_gpu_info(size_t idx) {
     VK_LOG_DEBUG("ggml_vk_print_gpu_info(" << dev_num << ")");
     GGML_ASSERT(vk_instance_initialized);
 
-    std::vector<vk::PhysicalDevice> devices = vk_instance.instance.enumeratePhysicalDevices();
-
-    if (dev_num >= devices.size()) {
-        std::cerr << "ggml_vulkan: Device with index " << dev_num << " does not exist." << std::endl;
-        throw std::runtime_error("Device not found");
-    }
-
-    vk::PhysicalDevice physical_device = devices[dev_num];
+    vk::PhysicalDevice physical_device = ggml_vk_cached_physical_device(dev_num);
     std::vector<vk::ExtensionProperties> ext_props = physical_device.enumerateDeviceExtensionProperties();
 
     bool fp16_storage = false;
@@ -5993,6 +6015,9 @@ void ggml_vk_instance_init() {
     VULKAN_HPP_DEFAULT_DISPATCHER.init(vk_instance.instance);
 
     std::vector<vk::PhysicalDevice> devices = vk_instance.instance.enumeratePhysicalDevices();
+    // Keep these handles. device_indices stores positions in this vector, and a
+    // later re-enumeration can come back in a different order on Windows.
+    vk_instance.physical_devices = devices;
 
     // Emulate behavior of CUDA_VISIBLE_DEVICES for Vulkan
     char * devices_env = getenv("GGML_VK_VISIBLE_DEVICES");
@@ -14164,10 +14189,9 @@ int ggml_vk_get_device_count() {
 void ggml_vk_get_device_description(int device, char * description, size_t description_size) {
     ggml_vk_instance_init();
 
-    std::vector<vk::PhysicalDevice> devices = vk_instance.instance.enumeratePhysicalDevices();
+    const vk::PhysicalDevice physical_device = ggml_vk_cached_physical_device(static_cast<size_t>(device));
 
-    vk::PhysicalDeviceProperties props;
-    devices[device].getProperties(&props);
+    vk::PhysicalDeviceProperties props = physical_device.getProperties();
 
     snprintf(description, description_size, "%s", props.deviceName.data());
 }
@@ -16548,7 +16572,7 @@ void ggml_backend_vk_get_device_memory(int device, size_t * free, size_t * total
     GGML_ASSERT(device < (int) vk_instance.device_indices.size());
     GGML_ASSERT(device < (int) vk_instance.device_supports_membudget.size());
 
-    vk::PhysicalDevice vkdev = vk_instance.instance.enumeratePhysicalDevices()[vk_instance.device_indices[device]];
+    vk::PhysicalDevice vkdev = ggml_vk_cached_physical_device(vk_instance.device_indices[device]);
     vk::PhysicalDeviceMemoryBudgetPropertiesEXT budgetprops;
     vk::PhysicalDeviceMemoryProperties2 memprops = {};
     const bool membudget_supported = vk_instance.device_supports_membudget[device];
@@ -16583,7 +16607,7 @@ void ggml_backend_vk_get_device_memory(int device, size_t * free, size_t * total
 static vk::PhysicalDeviceType ggml_backend_vk_get_device_type(int device_idx) {
     GGML_ASSERT(device_idx >= 0 && device_idx < (int) vk_instance.device_indices.size());
 
-    vk::PhysicalDevice device = vk_instance.instance.enumeratePhysicalDevices()[vk_instance.device_indices[device_idx]];
+    vk::PhysicalDevice device = ggml_vk_cached_physical_device(vk_instance.device_indices[device_idx]);
 
     vk::PhysicalDeviceProperties2 props = {};
     device.getProperties2(&props);
@@ -16594,7 +16618,7 @@ static vk::PhysicalDeviceType ggml_backend_vk_get_device_type(int device_idx) {
 static std::string ggml_backend_vk_get_device_pci_id(int device_idx) {
     GGML_ASSERT(device_idx >= 0 && device_idx < (int) vk_instance.device_indices.size());
 
-    vk::PhysicalDevice device = vk_instance.instance.enumeratePhysicalDevices()[vk_instance.device_indices[device_idx]];
+    vk::PhysicalDevice device = ggml_vk_cached_physical_device(vk_instance.device_indices[device_idx]);
 
     const std::vector<vk::ExtensionProperties> ext_props = device.enumerateDeviceExtensionProperties();
 
